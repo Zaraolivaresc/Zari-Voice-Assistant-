@@ -132,6 +132,7 @@ async function startServer(): Promise<void> {
 
     const ai = new GoogleGenAI({
       apiKey,
+      apiVersion: "v1beta",
       httpOptions: {
         headers: {
           "User-Agent": "aistudio-build",
@@ -141,14 +142,42 @@ async function startServer(): Promise<void> {
 
     let liveSession: Awaited<ReturnType<typeof ai.live.connect>> | null = null;
     let isClosing = false;
-    let readySent = false;
+    const pendingClientMessages: Array<{ audio?: string; text?: string }> = [];
 
-    const emitReady = () => {
-      if (!readySent) {
-        readySent = true;
-        sendJson(clientWs, { ready: true });
+    const forwardToGemini = (
+      session: NonNullable<typeof liveSession>,
+      parsed: { audio?: string; text?: string }
+    ) => {
+      if (parsed.audio) {
+        session.sendRealtimeInput({
+          audio: {
+            data: parsed.audio,
+            mimeType: "audio/pcm;rate=16000",
+          },
+        });
+      } else if (parsed.text && parsed.text.trim()) {
+        session.sendClientContent({
+          turns: [{ role: "user", parts: [{ text: parsed.text.trim() }] }],
+          turnComplete: true,
+        });
       }
     };
+
+    clientWs.on("message", (raw) => {
+      try {
+        const parsed = JSON.parse(raw.toString()) as {
+          audio?: string;
+          text?: string;
+        };
+        if (liveSession) {
+          forwardToGemini(liveSession, parsed);
+        } else {
+          pendingClientMessages.push(parsed);
+        }
+      } catch (err) {
+        console.error("[Zari Live] Client message error:", err);
+      }
+    });
 
     try {
       liveSession = await ai.live.connect({
@@ -167,9 +196,6 @@ async function startServer(): Promise<void> {
           systemInstruction: buildSystemInstruction(lang),
         },
         callbacks: {
-          onopen: () => {
-            emitReady();
-          },
           onmessage: (message: LiveServerMessage) => {
             const content = message.serverContent;
             if (!content) return;
@@ -197,6 +223,7 @@ async function startServer(): Promise<void> {
               event && typeof event === "object" && "message" in event
                 ? String((event as { message: unknown }).message)
                 : "Live voice connection encountered an error.";
+            console.error("[Zari Live] Gemini Live error:", msg);
             sendJson(clientWs, { error: msg });
           },
           onclose: () => {
@@ -207,38 +234,25 @@ async function startServer(): Promise<void> {
           },
         },
       });
-      emitReady();
+
+      if (isClosing || clientWs.readyState !== WebSocket.OPEN) {
+        liveSession.close();
+        return;
+      }
+
+      sendJson(clientWs, { ready: true });
+      while (pendingClientMessages.length > 0) {
+        const queued = pendingClientMessages.shift();
+        if (queued) forwardToGemini(liveSession, queued);
+      }
     } catch (err) {
       const errorMessage =
         err instanceof Error ? err.message : "Unable to connect to Gemini Live API.";
+      console.error("[Zari Live] Connect failed:", errorMessage);
       sendJson(clientWs, { error: errorMessage });
       clientWs.close();
       return;
     }
-
-    clientWs.on("message", (raw) => {
-      if (!liveSession) return;
-      try {
-        const parsed = JSON.parse(raw.toString()) as {
-          audio?: string;
-          text?: string;
-        };
-        if (parsed.audio) {
-          liveSession.sendRealtimeInput({
-            audio: {
-              data: parsed.audio,
-              mimeType: "audio/pcm;rate=16000",
-            },
-          });
-        } else if (parsed.text && parsed.text.trim()) {
-          liveSession.sendRealtimeInput({
-            text: parsed.text.trim(),
-          });
-        }
-      } catch {
-        // Ignore malformed client payloads
-      }
-    });
 
     clientWs.on("close", () => {
       isClosing = true;

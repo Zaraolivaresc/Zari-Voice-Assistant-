@@ -85,6 +85,7 @@ export function useZariLive(languagePreference: LanguagePreference) {
   const pendingPromptRef = useRef<string | null>(null);
   const activeUserEntryIdRef = useRef<string | null>(null);
   const activeZariEntryIdRef = useRef<string | null>(null);
+  const serverErrorRef = useRef<boolean>(false);
 
   useEffect(() => {
     isMutedRef.current = isMuted;
@@ -280,12 +281,18 @@ export function useZariLive(languagePreference: LanguagePreference) {
       setMicNotice(null);
       setIsMuted(false);
       isMutedRef.current = false;
+      serverErrorRef.current = false;
       pendingPromptRef.current = initialTextPrompt ?? null;
       setStatus("connecting");
 
-      // Create audio contexts on user gesture
+      // Create audio contexts on user gesture (fallback cleanly if fixed sampleRate is unsupported)
       const AudioCtx = window.AudioContext;
-      const outputCtx = new AudioCtx({ sampleRate: 24000 });
+      let outputCtx: AudioContext;
+      try {
+        outputCtx = new AudioCtx({ sampleRate: 24000 });
+      } catch {
+        outputCtx = new AudioCtx();
+      }
       outputCtxRef.current = outputCtx;
 
       const analyser = outputCtx.createAnalyser();
@@ -324,7 +331,12 @@ export function useZariLive(languagePreference: LanguagePreference) {
 
       if (micStream) {
         streamRef.current = micStream;
-        const inputCtx = new AudioCtx({ sampleRate: 16000 });
+        let inputCtx: AudioContext;
+        try {
+          inputCtx = new AudioCtx({ sampleRate: 16000 });
+        } catch {
+          inputCtx = new AudioCtx();
+        }
         inputCtxRef.current = inputCtx;
         if (inputCtx.state === "suspended") {
           await inputCtx.resume().catch(() => {});
@@ -347,9 +359,22 @@ export function useZariLive(languagePreference: LanguagePreference) {
           const ws = wsRef.current;
           if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
-          const inputData = event.inputBuffer.getChannelData(0);
-          setInputLevel(computeRms(inputData));
-          const base64 = floatTo16BitPcmBase64(inputData);
+          const rawInput = event.inputBuffer.getChannelData(0);
+          setInputLevel(computeRms(rawInput));
+
+          let pcmInput = rawInput;
+          const actualRate = inputCtx.sampleRate;
+          if (actualRate !== 16000) {
+            const ratio = actualRate / 16000;
+            const newLength = Math.floor(rawInput.length / ratio);
+            const resampled = new Float32Array(newLength);
+            for (let i = 0; i < newLength; i++) {
+              resampled[i] = rawInput[Math.floor(i * ratio)];
+            }
+            pcmInput = resampled;
+          }
+
+          const base64 = floatTo16BitPcmBase64(pcmInput);
           ws.send(JSON.stringify({ audio: base64 }));
         };
 
@@ -380,6 +405,7 @@ export function useZariLive(languagePreference: LanguagePreference) {
           };
 
           if (msg.error) {
+            serverErrorRef.current = true;
             setErrorMessage(msg.error);
             setStatus("error");
             cleanupResources();
@@ -437,8 +463,11 @@ export function useZariLive(languagePreference: LanguagePreference) {
       };
 
       ws.onerror = () => {
-        setErrorMessage("Connection to Zari could not be established.");
-        setStatus("error");
+        if (!serverErrorRef.current) {
+          serverErrorRef.current = true;
+          setErrorMessage("Connection to Zari could not be established.");
+          setStatus("error");
+        }
         cleanupResources();
       };
 
@@ -446,6 +475,10 @@ export function useZariLive(languagePreference: LanguagePreference) {
         if (isConnectedRef.current) {
           cleanupResources();
           setStatus("idle");
+        } else if (!serverErrorRef.current) {
+          setErrorMessage("Connection to Zari closed unexpectedly.");
+          setStatus("error");
+          cleanupResources();
         }
       };
     },
