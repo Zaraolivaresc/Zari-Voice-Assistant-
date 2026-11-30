@@ -1,0 +1,6 @@
+{
+  "name": "Zara Olivares — Zari Voice Concierge",
+  "description": "Minimalist portfolio and multilingual AI voice concierge (Zari) for Zara Olivares, Luxury Client Experience, Events & Protocol specialist in Paris.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
